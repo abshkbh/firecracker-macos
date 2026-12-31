@@ -1,76 +1,157 @@
 # Firecracker for macOS
 
-[Firecracker](https://github.com/firecracker-microvm/firecracker) 1.19.0 as a native process on Apple
-Silicon. It uses Apple's Hypervisor.framework, so there is no Linux VM around it. The API, the guest's
-devices, and the snapshot code are Firecracker's own.
+This is [Firecracker](https://github.com/firecracker-microvm/firecracker) 1.19.0, built to run directly
+on a Mac with Apple Silicon. Each VM is one `firecracker` process that uses Apple's
+Hypervisor.framework, so you don't need a Linux VM around it.
 
-It is for developing on a Mac what runs on Firecracker in production, and is made for
-[Exo](https://github.com/exoharness/exo). Do not run untrusted code with it in production. This is not
-a project of the Firecracker team.
+Use it to develop on a Mac what you run on Firecracker in production. The API, the guest's devices,
+and the snapshot code are Firecracker's own, so your code talks to the same VMM in both places.
+
+We built it for [Exo](https://github.com/exoharness/exo), and it supports the parts of Firecracker
+that Exo uses. Run it for local development only: it has no jailer or seccomp filters. The Firecracker
+team doesn't maintain this project.
 
 ## Install
 
-Take `firecracker` from a release archive, or build it. It needs macOS 15 or newer.
+You need a Mac with Apple Silicon and macOS 15 or newer.
 
 ```sh
-./build.sh     # build/bin/firecracker
+version=1.19.0-1
+name=firecracker-macos-v$version-aarch64
+url=https://github.com/exoharness/firecracker-macos/releases/download/v$version
+
+curl -fLO "$url/$name.tgz"
+curl -fLO "$url/$name.tgz.sha256"
+shasum -a 256 -c "$name.tgz.sha256"
+tar -xzf "$name.tgz" --strip-components 1 "$name/firecracker"
+./firecracker --version
 ```
 
-The binary has to be signed with the right to use the hypervisor. `build.sh` does that, without an
-Apple developer account.
+Download it with `curl` as shown. macOS blocks the binary if you download it in a browser, because it
+isn't signed with an Apple developer account.
 
-## Test
+## Start a VM
 
-The tests start VMs with Exo's guest. Put `vmlinux` and `exo-firecracker-initramfs.cpio` in
-`build/guest`, or set `GUEST` to their directory.
+A VM needs a Linux kernel and a disk. The Firecracker project publishes both for its own tests, about
+120 MB together:
 
 ```sh
-test/rootfs.sh              # makes the disk of the test VMs, with Docker
-test/run.sh [pattern...]
+files=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261105-6ea6634994fa-0/aarch64
+curl -f "$files/vmlinux-6.18.56" -o vmlinux
+curl -f "$files/ubuntu-24.04.squashfs" -o ubuntu.squashfs
 ```
 
-## How it works
+Describe the VM in `vm.json`:
 
-`build.sh` downloads Firecracker's source, checks its hash, and applies `patches/firecracker.patch`.
-Cargo replaces the crates through which Firecracker uses Linux with ones in `crates/` that have the
-same API:
+```sh
+cat > vm.json <<'JSON'
+{
+  "boot-source": {
+    "kernel_image_path": "vmlinux",
+    "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/bin/bash"
+  },
+  "drives": [
+    {
+      "drive_id": "rootfs",
+      "path_on_host": "ubuntu.squashfs",
+      "is_root_device": true,
+      "is_read_only": true
+    }
+  ],
+  "machine-config": { "vcpu_count": 2, "mem_size_mib": 512 }
+}
+JSON
+```
 
-| Crate | Instead of Linux |
+Start it:
+
+```sh
+./firecracker --no-api --config-file vm.json
+```
+
+You get a root shell in Ubuntu. Its disk is read-only, and it has no network. Type `exit` to stop the
+VM.
+
+To control a VM from your own code, start `./firecracker --api-sock firecracker.sock` and send it the
+same requests as on Linux. Firecracker's
+[getting started guide](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/getting-started.md)
+and [API specification](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/swagger/firecracker.yaml)
+apply, except for the differences listed here and the network setup.
+
+## What differs from Linux
+
+| Part | On macOS |
 | --- | --- |
-| `kvm-ioctls` | KVM, with Hypervisor.framework |
-| `vmm-sys-util` | eventfd, epoll and timerfd, with pipes and kqueue. Added to the original crate |
-| `network` | TAP devices and nftables, with a user-space network |
-| `linux-libc`, `memfd`, `userfaultfd` | names and calls that macOS does not have |
+| Isolation of the process | No jailer or seccomp filters. Exo limits the process with Seatbelt, the macOS sandbox. |
+| Network | A network inside the `firecracker` process replaces TAP devices and nftables. It carries TCP and UDP over IPv4, and only the gateway answers pings. |
+| Snapshots | A snapshot from a Mac doesn't load on Linux, or the other way around. |
+| Not supported | vhost-user, io_uring, PCI devices from the host, huge pages, and page faults handled by another process. |
 
-To change the patch, edit the source in `build/firecracker` and save the difference:
+## Give a VM a network
+
+Firecracker reads the network's settings from a JSON file in its working directory. The file has the
+name you set as `host_dev_name`, such as `tap0`, and these fields: `gateway`, `guest`, `host`,
+`interface`, and `rules`. `test/fc.py` has a complete example.
+
+`rules` holds the nftables commands that Exo writes on Linux. Without rules, the network blocks all
+traffic. Firecracker rejects a command it doesn't support.
+
+While the VM runs, Firecracker listens on a Unix socket next to that file, such as `tap0.sock`. Each
+connection takes one request:
+
+| Send | What happens |
+| --- | --- |
+| `nft`, a line break, and commands until the end of the input | Applies all the commands, or none if one fails. Answers `ok` or the error. |
+| `connect <port>` and a line break | Connects to that port in the guest. After the answer `ok`, the socket carries the connection. |
+
+## Build it yourself
+
+You need Apple's command line tools (`xcode-select --install`) and [rustup](https://rustup.rs), which
+installs the Rust version that Firecracker uses.
+
+```sh
+./build.sh
+```
+
+This downloads Firecracker's source, applies the changes in this repository, and writes
+`build/bin/firecracker`. It also signs the binary with permission to use the hypervisor, which works
+without an Apple developer account.
+
+## Change the code
+
+`build.sh` applies `patches/firecracker.patch` to Firecracker's source. The patch is small because most
+of the work happens in `crates/`. Firecracker reaches Linux through a few Rust crates, and Cargo
+swaps them for these, which have the same API:
+
+| Crate | What it does on macOS |
+| --- | --- |
+| `kvm-ioctls` | Runs the VM with Hypervisor.framework instead of KVM |
+| `vmm-sys-util` | Adds eventfd, epoll, and timerfd to the original crate, using pipes and kqueue |
+| `network` | Replaces TAP devices and nftables |
+| `linux-libc`, `memfd`, and `userfaultfd` | Define Linux names and calls that macOS doesn't have |
+
+Edit the crates in place. To change the patch, edit the source in `build/firecracker`, then save it:
 
 ```sh
 git -C build/firecracker diff --no-ext-diff -- . ':!Cargo.lock' > patches/firecracker.patch
 cp build/firecracker/Cargo.lock .
 ```
 
-## Network
+## Test
 
-Firecracker opens the device `tap0` from its working directory, a JSON file with `gateway`, `guest`,
-`host`, `interface`, and `rules`. The rules are the nftables commands that Exo writes on Linux.
-Without rules nothing gets through, and a command that is not known is an error.
+The tests start VMs, so run them on your Mac. GitHub's Macs can't start VMs, and CI only checks the
+build and the network rules.
 
-The socket `tap0.sock` next to that file takes one request per connection:
+You need Docker, `brew install e2fsprogs`, and Exo's guest files. Put `vmlinux` and
+`exo-firecracker-initramfs.cpio` in `build/guest`, then run:
 
-- `nft`, a line break, and commands until the end of the input. Either all or none apply. The answer
-  is `ok` or the error.
-- `connect <port>` and a line break connects to the guest. After the answer `ok` the socket carries
-  the connection.
-
-## What differs from Linux
-
-- There is no jailer, and there are no seccomp filters. Exo confines the process with Seatbelt.
-- Only the parts that Exo uses are supported: no vhost-user, io_uring, PCI devices from the host, page
-  faults handled by another process, or huge pages.
-- The network carries TCP and UDP over IPv4. It answers pings only for the gateway.
-- Snapshots cannot move between a Mac and a Linux host.
+```sh
+test/rootfs.sh              # makes the disk for the test VMs
+test/run.sh                 # runs every test
+test/run.sh snapshot        # runs the tests whose name contains "snapshot"
+```
 
 ## Release
 
-Set `RELEASE` in `upstream.env`, and push the tag `v<RELEASE>`. GitHub builds the archive and
+Set `RELEASE` in `upstream.env`, merge it, and push the tag `v<RELEASE>`. GitHub builds the archive and
 publishes it with its SHA-256.
