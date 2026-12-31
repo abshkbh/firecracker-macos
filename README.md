@@ -133,6 +133,7 @@ swaps them for these, which have the same API:
 Edit the crates in place. To change the patch, edit the source in `build/firecracker`, then save it:
 
 ```sh
+git -C build/firecracker add --intent-to-add .   # includes new files in the patch
 git -C build/firecracker diff --no-ext-diff -- . ':!Cargo.lock' > patches/firecracker.patch
 cp build/firecracker/Cargo.lock .
 ```

@@ -1,4 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
+index 954fc22..633b420 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -1,5 +1,6 @@
@@ -23,6 +24,7 @@ diff --git a/Cargo.toml b/Cargo.toml
  missing_debug_implementations = "warn"
  unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 diff --git a/src/firecracker/Cargo.toml b/src/firecracker/Cargo.toml
+index 9af43ed..55df6b3 100644
 --- a/src/firecracker/Cargo.toml
 +++ b/src/firecracker/Cargo.toml
 @@ -34,8 +34,13 @@ utils = { path = "../utils" }
@@ -41,6 +43,7 @@ diff --git a/src/firecracker/Cargo.toml b/src/firecracker/Cargo.toml
  serde_json = "1.0.150"
  
 diff --git a/src/firecracker/build.rs b/src/firecracker/build.rs
+index fa86823..7d52e87 100644
 --- a/src/firecracker/build.rs
 +++ b/src/firecracker/build.rs
 @@ -1,16 +1,25 @@
@@ -70,6 +73,7 @@ diff --git a/src/firecracker/build.rs b/src/firecracker/build.rs
      // Target triple
      let target = std::env::var("TARGET").expect("Missing target.");
 diff --git a/src/firecracker/src/main.rs b/src/firecracker/src/main.rs
+index 4dfb8d3..31bda3c 100644
 --- a/src/firecracker/src/main.rs
 +++ b/src/firecracker/src/main.rs
 @@ -7,6 +7,9 @@ compile_error!(
@@ -101,6 +105,7 @@ diff --git a/src/firecracker/src/main.rs b/src/firecracker/src/main.rs
      // SAFETY: Parameters are valid since they are copied verbatim
      // from the kernel's UAPI.
 diff --git a/src/firecracker/src/seccomp.rs b/src/firecracker/src/seccomp.rs
+index 4fae368..da9fe6f 100644
 --- a/src/firecracker/src/seccomp.rs
 +++ b/src/firecracker/src/seccomp.rs
 @@ -62,8 +62,15 @@ pub fn get_filters(config: SeccompConfig) -> Result<BpfThreadMap, FilterError> {
@@ -119,7 +124,174 @@ diff --git a/src/firecracker/src/seccomp.rs b/src/firecracker/src/seccomp.rs
  fn get_default_filters() -> Result<BpfThreadMap, FilterError> {
      // Retrieve, at compile-time, the serialized binary filter generated with seccompiler.
      let bytes: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/seccomp_filter.bpf"));
+diff --git a/src/utils/src/kqueue_timer.rs b/src/utils/src/kqueue_timer.rs
+new file mode 100644
+index 0000000..756006c
+--- /dev/null
++++ b/src/utils/src/kqueue_timer.rs
+@@ -0,0 +1,160 @@
++// Copyright 2026 The firecracker-macos authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! A timer whose expiration can be polled, for macOS: a kqueue that holds one timer.
++
++use std::io;
++use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
++use std::time::{Duration, Instant};
++
++/// The macOS stand-in for a Linux timerfd.
++#[derive(Debug)]
++pub struct KqueueTimer {
++    kqueue: OwnedFd,
++    /// When the timer expires first, and the interval in which it does so again.
++    armed: Option<(Instant, Option<Duration>)>,
++    /// How many expirations were read.
++    seen: u64,
++}
++
++impl KqueueTimer {
++    /// Creates a timer that is not armed.
++    pub fn new() -> io::Result<Self> {
++        // SAFETY: takes no arguments.
++        let kqueue = unsafe { libc::kqueue() };
++        if kqueue < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        // SAFETY: the descriptor was just opened, and nothing else owns it.
++        let kqueue = unsafe {
++            libc::fcntl(kqueue, libc::F_SETFD, libc::FD_CLOEXEC);
++            OwnedFd::from_raw_fd(kqueue)
++        };
++        Ok(KqueueTimer {
++            kqueue,
++            armed: None,
++            seen: 0,
++        })
++    }
++
++    /// Makes the kqueue readable after `duration`, or not at all.
++    fn schedule(&self, duration: Option<Duration>) -> io::Result<()> {
++        let change = libc::kevent {
++            ident: 0,
++            filter: libc::EVFILT_TIMER,
++            flags: match duration {
++                Some(_) => libc::EV_ADD | libc::EV_ONESHOT,
++                None => libc::EV_DELETE,
++            },
++            // Critical: macOS would otherwise delay the timer to save power.
++            fflags: libc::NOTE_NSECONDS | libc::NOTE_CRITICAL,
++            data: isize::try_from(duration.unwrap_or_default().as_nanos()).unwrap_or(isize::MAX),
++            udata: std::ptr::null_mut(),
++        };
++        // SAFETY: passes one valid change, and no room for events.
++        let ret = unsafe {
++            libc::kevent(
++                self.kqueue.as_raw_fd(),
++                &change,
++                1,
++                std::ptr::null_mut(),
++                0,
++                std::ptr::null(),
++            )
++        };
++        if ret < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(())
++    }
++
++    /// Arms the timer. As with a timerfd, a `duration` of zero disarms it.
++    pub fn arm(&mut self, duration: Duration, interval: Option<Duration>) -> io::Result<()> {
++        self.seen = 0;
++        if duration.is_zero() {
++            self.armed = None;
++            // Fails if there is no timer to delete.
++            let _ = self.schedule(None);
++            return Ok(());
++        }
++        let interval = interval.filter(|interval| !interval.is_zero());
++        self.armed = Some((Instant::now() + duration, interval));
++        self.schedule(Some(duration))
++    }
++
++    /// Returns how often the timer expired since the last call.
++    pub fn read(&mut self) -> io::Result<u64> {
++        let Some((first, interval)) = self.armed else {
++            return Ok(0);
++        };
++        let now = Instant::now();
++        let Some(late) = now.checked_duration_since(first) else {
++            return Ok(0);
++        };
++        let Some(interval) = interval else {
++            self.armed = None;
++            // The timer may be about to fire, or have fired already.
++            let _ = self.schedule(None);
++            return Ok(1);
++        };
++        let total = 1 + u64::try_from(late.as_nanos() / interval.as_nanos()).unwrap_or(u64::MAX);
++        // Adding the timer again would leave the kqueue readable.
++        let _ = self.schedule(None);
++        let next = interval - Duration::from_nanos_u128(late.as_nanos() % interval.as_nanos());
++        self.schedule(Some(next))?;
++        Ok(total - std::mem::replace(&mut self.seen, total))
++    }
++
++    /// Whether the timer will expire.
++    pub fn is_armed(&self) -> bool {
++        self.armed
++            .is_some_and(|(first, interval)| interval.is_some() || Instant::now() < first)
++    }
++}
++
++impl AsRawFd for KqueueTimer {
++    fn as_raw_fd(&self) -> RawFd {
++        self.kqueue.as_raw_fd()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn is_readable(timer: &KqueueTimer) -> bool {
++        let mut poll = libc::pollfd {
++            fd: timer.as_raw_fd(),
++            events: libc::POLLIN,
++            revents: 0,
++        };
++        // SAFETY: passes one valid pollfd.
++        unsafe { libc::poll(&mut poll, 1, 0) == 1 }
++    }
++
++    #[test]
++    fn one_shot_and_interval() {
++        const MS: Duration = Duration::from_millis(1);
++        let mut timer = KqueueTimer::new().unwrap();
++        assert!(!timer.is_armed());
++
++        timer.arm(20 * MS, None).unwrap();
++        assert!(timer.is_armed() && !is_readable(&timer));
++        assert_eq!(timer.read().unwrap(), 0);
++        std::thread::sleep(30 * MS);
++        assert!(!timer.is_armed() && is_readable(&timer));
++        assert_eq!(timer.read().unwrap(), 1);
++        assert!(!is_readable(&timer));
++
++        timer.arm(5 * MS, Some(10 * MS)).unwrap();
++        std::thread::sleep(50 * MS);
++        assert!(is_readable(&timer));
++        assert!(timer.read().unwrap() >= 4);
++        assert!(timer.is_armed() && !is_readable(&timer));
++        std::thread::sleep(20 * MS);
++        assert!(is_readable(&timer));
++
++        timer.arm(Duration::ZERO, None).unwrap();
++        assert!(!timer.is_armed() && !is_readable(&timer));
++    }
++}
 diff --git a/src/utils/src/lib.rs b/src/utils/src/lib.rs
+index 5c0b827..387fb8a 100644
 --- a/src/utils/src/lib.rs
 +++ b/src/utils/src/lib.rs
 @@ -2,5 +2,7 @@
@@ -131,6 +303,7 @@ diff --git a/src/utils/src/lib.rs b/src/utils/src/lib.rs
  pub mod time;
  pub mod validators;
 diff --git a/src/utils/src/time.rs b/src/utils/src/time.rs
+index 0960f88..7f51c3a 100644
 --- a/src/utils/src/time.rs
 +++ b/src/utils/src/time.rs
 @@ -1,11 +1,20 @@
@@ -328,6 +501,7 @@ diff --git a/src/utils/src/time.rs b/src/utils/src/time.rs
  }
  
 diff --git a/src/vmm/Cargo.toml b/src/vmm/Cargo.toml
+index 8c57f73..03fce98 100644
 --- a/src/vmm/Cargo.toml
 +++ b/src/vmm/Cargo.toml
 @@ -64,6 +64,10 @@ zerocopy = { version = "0.8.50" }
@@ -342,6 +516,7 @@ diff --git a/src/vmm/Cargo.toml b/src/vmm/Cargo.toml
  criterion = { version = "0.8.2", default-features = false }
  device_tree = "1.1.0"
 diff --git a/src/vmm/src/arch/aarch64/gic/gicv3/mod.rs b/src/vmm/src/arch/aarch64/gic/gicv3/mod.rs
+index 5d131cf..3c837b7 100644
 --- a/src/vmm/src/arch/aarch64/gic/gicv3/mod.rs
 +++ b/src/vmm/src/arch/aarch64/gic/gicv3/mod.rs
 @@ -52,6 +52,12 @@ impl GICv3 {
@@ -369,6 +544,7 @@ diff --git a/src/vmm/src/arch/aarch64/gic/gicv3/mod.rs b/src/vmm/src/arch/aarch6
              its_device: None,
          }))
 diff --git a/src/vmm/src/arch/aarch64/mod.rs b/src/vmm/src/arch/aarch64/mod.rs
+index c86a038..0948b0e 100644
 --- a/src/vmm/src/arch/aarch64/mod.rs
 +++ b/src/vmm/src/arch/aarch64/mod.rs
 @@ -141,7 +141,7 @@ pub fn configure_system_for_boot(
@@ -381,6 +557,7 @@ diff --git a/src/vmm/src/arch/aarch64/mod.rs b/src/vmm/src/arch/aarch64/mod.rs
      }
  
 diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
+index 933e75e..3ebc9c3 100644
 --- a/src/vmm/src/devices/virtio/block/virtio/device.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
 @@ -12,9 +12,11 @@ use std::fs::{File, OpenOptions};
@@ -431,6 +608,7 @@ diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/dev
  fn calculate_blk_size_and_topology(
      attrs: BlockDeviceAttributes,
 diff --git a/src/vmm/src/devices/virtio/net/mod.rs b/src/vmm/src/devices/virtio/net/mod.rs
+index 371ae45..c2efe96 100644
 --- a/src/vmm/src/devices/virtio/net/mod.rs
 +++ b/src/vmm/src/devices/virtio/net/mod.rs
 @@ -22,6 +22,7 @@ mod event_handler;
@@ -442,6 +620,7 @@ diff --git a/src/vmm/src/devices/virtio/net/mod.rs b/src/vmm/src/devices/virtio/
  
  mod generated;
 diff --git a/src/vmm/src/devices/virtio/net/tap.rs b/src/vmm/src/devices/virtio/net/tap.rs
+index ceeabd6..ec9fa11 100644
 --- a/src/vmm/src/devices/virtio/net/tap.rs
 +++ b/src/vmm/src/devices/virtio/net/tap.rs
 @@ -5,6 +5,9 @@
@@ -512,6 +691,7 @@ diff --git a/src/vmm/src/devices/virtio/net/tap.rs b/src/vmm/src/devices/virtio/
          // SAFETY: ioctl is safe. Called with a valid tap fd, and we check the return.
          if unsafe { ioctl_with_ref(&self.tap_file, TUNSETVNETHDRSZ(), &size) } < 0 {
 diff --git a/src/vmm/src/devices/virtio/vsock/unix/muxer.rs b/src/vmm/src/devices/virtio/vsock/unix/muxer.rs
+index 17577a7..f10431e 100644
 --- a/src/vmm/src/devices/virtio/vsock/unix/muxer.rs
 +++ b/src/vmm/src/devices/virtio/vsock/unix/muxer.rs
 @@ -720,7 +720,12 @@ impl VsockMuxer {
@@ -528,6 +708,7 @@ diff --git a/src/vmm/src/devices/virtio/vsock/unix/muxer.rs b/src/vmm/src/device
          let path = path.as_bytes();
          if path.contains(&0) {
 diff --git a/src/vmm/src/io_uring/mod.rs b/src/vmm/src/io_uring/mod.rs
+index f0cd94e..f20f3e9 100644
 --- a/src/vmm/src/io_uring/mod.rs
 +++ b/src/vmm/src/io_uring/mod.rs
 @@ -109,6 +109,10 @@ impl<T: Debug> IoUring<T> {
@@ -542,6 +723,7 @@ diff --git a/src/vmm/src/io_uring/mod.rs b/src/vmm/src/io_uring/mod.rs
              // Create the ring as disabled, so that we may register restrictions.
              flags: generated::IORING_SETUP_R_DISABLED,
 diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
+index 0b087ec..01a01a6 100644
 --- a/src/vmm/src/lib.rs
 +++ b/src/vmm/src/lib.rs
 @@ -12,6 +12,10 @@
@@ -556,6 +738,7 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
  /// Supported platforms: x86_64 and aarch64.
  pub mod arch;
 diff --git a/src/vmm/src/seccomp.rs b/src/vmm/src/seccomp.rs
+index 6732f24..a24fd54 100644
 --- a/src/vmm/src/seccomp.rs
 +++ b/src/vmm/src/seccomp.rs
 @@ -91,7 +91,14 @@ struct SockFprog {
@@ -574,6 +757,7 @@ diff --git a/src/vmm/src/seccomp.rs b/src/vmm/src/seccomp.rs
      // If the program is empty, don't install the filter.
      if bpf_filter.is_empty() {
 diff --git a/src/vmm/src/test_utils/mod.rs b/src/vmm/src/test_utils/mod.rs
+index 065d6b5..424a499 100644
 --- a/src/vmm/src/test_utils/mod.rs
 +++ b/src/vmm/src/test_utils/mod.rs
 @@ -157,8 +157,13 @@ pub fn create_tmp_socket() -> (TempDir, String) {
@@ -592,6 +776,7 @@ diff --git a/src/vmm/src/test_utils/mod.rs b/src/vmm/src/test_utils/mod.rs
  
          std::ptr::copy(
 diff --git a/src/vmm/src/utils/signal.rs b/src/vmm/src/utils/signal.rs
+index 5178c7e..b5f5c5d 100644
 --- a/src/vmm/src/utils/signal.rs
 +++ b/src/vmm/src/utils/signal.rs
 @@ -1,6 +1,8 @@
@@ -604,6 +789,7 @@ diff --git a/src/vmm/src/utils/signal.rs b/src/vmm/src/utils/signal.rs
  pub use vmm_sys_util::signal::*;
  
 diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
+index e3c7a20..8b9d4a0 100644
 --- a/src/vmm/src/vstate/memory.rs
 +++ b/src/vmm/src/vstate/memory.rs
 @@ -771,6 +771,10 @@ impl GuestRegionMmapExt {
@@ -647,6 +833,7 @@ diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
              // recovered from.
              if ret == libc::MAP_FAILED {
 diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
+index 5ea8d73..c231772 100644
 --- a/src/vmm/src/vstate/vcpu.rs
 +++ b/src/vmm/src/vstate/vcpu.rs
 @@ -5,6 +5,7 @@
@@ -693,6 +880,7 @@ diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
              .as_ref()
              // Safe to unwrap since constructor make this 'Some'.
 diff --git a/src/vmm/src/vstate/vm.rs b/src/vmm/src/vstate/vm.rs
+index 72af2bd..fa4dfd5 100644
 --- a/src/vmm/src/vstate/vm.rs
 +++ b/src/vmm/src/vstate/vm.rs
 @@ -887,14 +887,20 @@ fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
