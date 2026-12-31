@@ -1,0 +1,11 @@
+[package]
+name = "kvm-ioctls"
+version = "0.25.1"
+edition = "2024"
+license = "Apache-2.0"
+description = "The part of the kvm-ioctls API that Firecracker uses, on Apple's Hypervisor.framework"
+
+[dependencies]
+kvm-bindings = { version = "0.14.2", features = ["fam-wrappers"] }
+libc = "0.2.186"
+vmm-sys-util = "0.15.0"

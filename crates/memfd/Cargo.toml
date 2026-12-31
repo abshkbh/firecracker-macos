@@ -1,0 +1,10 @@
+[package]
+name = "memfd"
+version = "0.6.6"
+edition = "2024"
+license = "Apache-2.0"
+description = "The memfd API on POSIX shared memory"
+
+[dependencies]
+libc = "0.2.186"
+thiserror = "2"

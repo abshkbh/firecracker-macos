@@ -1,0 +1,10 @@
+[package]
+name = "linux-libc"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The libc crate for macOS, plus the names from Linux that Firecracker uses"
+
+[dependencies]
+libc = "0.2.186"
+vmm-sys-util = "0.15.0"

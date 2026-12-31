@@ -1,0 +1,15 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,6 +12,11 @@
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ pub use crate::linux::*;
+ 
++#[cfg(target_os = "macos")]
++mod macos;
++#[cfg(target_os = "macos")]
++pub use crate::macos::*;
++
+ #[cfg(unix)]
+ mod unix;
+ #[cfg(unix)]

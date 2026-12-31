@@ -1,0 +1,720 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,5 +1,6 @@
+ [workspace]
+ members = ["src/*"]
++exclude = ["macos"]
+ # We exclude the jailer below so that it does not get build by default. This is because "cargo build" compiles
+ # for the gnu target, and the jailer needs a statically compiled binary to work correctly.
+ # See https://github.com/firecracker-microvm/firecracker/commit/3bf285c8f8a815149923c562dd7edaffcaf10c4e
+@@ -15,6 +16,13 @@ default-members = [
+ ]
+ resolver = "2"
+ 
++# Firecracker for macOS: the Linux interfaces it is built on, with the same API.
++[patch.crates-io]
++kvm-ioctls = { path = "macos/kvm-ioctls" }
++memfd = { path = "macos/memfd" }
++userfaultfd = { path = "macos/userfaultfd" }
++vmm-sys-util = { path = "macos/vmm-sys-util" }
++
+ [workspace.lints.rust]
+ missing_debug_implementations = "warn"
+ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+diff --git a/src/firecracker/Cargo.toml b/src/firecracker/Cargo.toml
+--- a/src/firecracker/Cargo.toml
++++ b/src/firecracker/Cargo.toml
+@@ -34,8 +34,13 @@ utils = { path = "../utils" }
+ vmm = { path = "../vmm" }
+ vmm-sys-util = { version = "0.15.0", features = ["with-serde"] }
+ 
+-[build-dependencies]
++[target.'cfg(target_os = "macos")'.dependencies]
++linux-libc = { path = "../../macos/linux-libc" }
++
++[target.'cfg(target_os = "linux")'.build-dependencies]
+ seccompiler = { path = "../seccompiler" }
++
++[build-dependencies]
+ serde = { version = "1.0.228" }
+ serde_json = "1.0.150"
+ 
+diff --git a/src/firecracker/build.rs b/src/firecracker/build.rs
+--- a/src/firecracker/build.rs
++++ b/src/firecracker/build.rs
+@@ -1,16 +1,25 @@
+ // Copyright 2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ // SPDX-License-Identifier: Apache-2.0
+ 
++#[cfg(target_os = "linux")]
+ use std::path::Path;
+ 
++#[cfg(target_os = "linux")]
+ const ADVANCED_BINARY_FILTER_FILE_NAME: &str = "seccomp_filter.bpf";
+ 
++#[cfg(target_os = "linux")]
+ const JSON_DIR: &str = "../../resources/seccomp";
++#[cfg(target_os = "linux")]
+ const SECCOMPILER_SRC_DIR: &str = "../seccompiler/src";
+ 
++/// macOS has no seccomp, and so no filters.
++#[cfg(target_os = "macos")]
++fn main() {}
++
+ // This script is run on every modification in the target-specific JSON file in `resources/seccomp`.
+ // It compiles the JSON seccomp policies into a serializable BPF format, using seccompiler-bin.
+ // The generated binary code will get included in Firecracker's code, at compile-time.
++#[cfg(target_os = "linux")]
+ fn main() {
+     // Target triple
+     let target = std::env::var("TARGET").expect("Missing target.");
+diff --git a/src/firecracker/src/main.rs b/src/firecracker/src/main.rs
+--- a/src/firecracker/src/main.rs
++++ b/src/firecracker/src/main.rs
+@@ -7,6 +7,9 @@ compile_error!(
+      Build with the dev profile instead: `cargo build --features fuzzing`"
+ );
+ 
++#[cfg(target_os = "macos")]
++extern crate linux_libc as libc;
++
+ mod api_server;
+ mod api_server_adapter;
+ mod generated;
+@@ -340,7 +343,7 @@ fn main_exec() -> Result<(), MainError> {
+ 
+     register_signal_handlers().map_err(MainError::RegisterSignalHandlers)?;
+ 
+-    #[cfg(target_arch = "aarch64")]
++    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+     enable_ssbd_mitigation();
+ 
+     if let Err(err) = resize_fdtable() {
+@@ -522,7 +525,7 @@ fn resize_fdtable() -> Result<(), ResizeFdTableError> {
+ }
+ 
+ /// Enable SSBD mitigation through `prctl`.
+-#[cfg(target_arch = "aarch64")]
++#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+ pub fn enable_ssbd_mitigation() {
+     // SAFETY: Parameters are valid since they are copied verbatim
+     // from the kernel's UAPI.
+diff --git a/src/firecracker/src/seccomp.rs b/src/firecracker/src/seccomp.rs
+--- a/src/firecracker/src/seccomp.rs
++++ b/src/firecracker/src/seccomp.rs
+@@ -62,8 +62,15 @@ pub fn get_filters(config: SeccompConfig) -> Result<BpfThreadMap, FilterError> {
+     }
+ }
+ 
++/// macOS has no seccomp.
++#[cfg(target_os = "macos")]
++fn get_default_filters() -> Result<BpfThreadMap, FilterError> {
++    Ok(get_empty_filters())
++}
++
+ /// Retrieve the default filters containing the syscall rules required by `Firecracker`
+ /// to function. The binary file is generated via the `build.rs` script of this crate.
++#[cfg(target_os = "linux")]
+ fn get_default_filters() -> Result<BpfThreadMap, FilterError> {
+     // Retrieve, at compile-time, the serialized binary filter generated with seccompiler.
+     let bytes: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/seccomp_filter.bpf"));
+diff --git a/src/utils/src/lib.rs b/src/utils/src/lib.rs
+--- a/src/utils/src/lib.rs
++++ b/src/utils/src/lib.rs
+@@ -2,5 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ pub mod arg_parser;
++#[cfg(target_os = "macos")]
++mod kqueue_timer;
+ pub mod time;
+ pub mod validators;
+diff --git a/src/utils/src/time.rs b/src/utils/src/time.rs
+--- a/src/utils/src/time.rs
++++ b/src/utils/src/time.rs
+@@ -1,11 +1,20 @@
+ // Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ // SPDX-License-Identifier: Apache-2.0
+ 
++use std::fmt;
++#[cfg(target_os = "linux")]
+ use std::fs::File;
++#[cfg(target_os = "linux")]
+ use std::io::{ErrorKind, Read};
+-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
++#[cfg(target_os = "linux")]
++use std::os::unix::io::FromRawFd;
++use std::os::unix::io::{AsRawFd, RawFd};
++#[cfg(target_os = "linux")]
++use std::ptr;
+ use std::time::{Duration, Instant};
+-use std::{fmt, ptr};
++
++#[cfg(target_os = "macos")]
++use crate::kqueue_timer::KqueueTimer as File;
+ 
+ /// Constant to convert seconds to nanoseconds.
+ pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
+@@ -71,7 +80,10 @@ impl LocalTime {
+             tm_yday: 0,
+             tm_isdst: 0,
+             tm_gmtoff: 0,
++            #[cfg(target_os = "linux")]
+             tm_zone: std::ptr::null(),
++            #[cfg(target_os = "macos")]
++            tm_zone: std::ptr::null_mut(),
+         };
+ 
+         // SAFETY: Safe because the parameters are valid.
+@@ -205,20 +217,26 @@ pub enum TimerFd {
+ impl TimerFd {
+     /// Creates new MONOTONIC and NONBLOCK timerfd
+     pub fn new() -> Self {
+-        // SAFETY: all arguments are valid constants
+-        let fd = unsafe {
+-            libc::timerfd_create(
+-                libc::CLOCK_MONOTONIC,
+-                libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
+-            )
+-        };
+-        assert!(
+-            0 <= fd,
+-            "TimerFd creation failed: {:#}",
+-            std::io::Error::last_os_error()
+-        );
+-        // SAFETY: we just created valid fd
+-        TimerFd::Real(unsafe { File::from_raw_fd(fd) })
++        #[cfg(target_os = "macos")]
++        return TimerFd::Real(File::new().expect("TimerFd creation failed"));
++
++        #[cfg(target_os = "linux")]
++        {
++            // SAFETY: all arguments are valid constants
++            let fd = unsafe {
++                libc::timerfd_create(
++                    libc::CLOCK_MONOTONIC,
++                    libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
++                )
++            };
++            assert!(
++                0 <= fd,
++                "TimerFd creation failed: {:#}",
++                std::io::Error::last_os_error()
++            );
++            // SAFETY: we just created valid fd
++            TimerFd::Real(unsafe { File::from_raw_fd(fd) })
++        }
+     }
+ 
+     /// Creates a deterministic timer registered on `clock`.
+@@ -235,31 +253,37 @@ impl TimerFd {
+             #[cfg(any(test, feature = "test-utils"))]
+             TimerFd::Mock(mock) => return mock.arm(duration, interval),
+         };
+-        #[allow(clippy::cast_possible_wrap)]
+-        let spec = libc::itimerspec {
+-            it_value: libc::timespec {
+-                tv_sec: duration.as_secs() as i64,
+-                tv_nsec: duration.subsec_nanos() as i64,
+-            },
+-            it_interval: if let Some(interval) = interval {
+-                libc::timespec {
+-                    tv_sec: interval.as_secs() as i64,
+-                    tv_nsec: interval.subsec_nanos() as i64,
+-                }
+-            } else {
+-                libc::timespec {
+-                    tv_sec: 0,
+-                    tv_nsec: 0,
+-                }
+-            },
+-        };
+-        // SAFETY: Safe because this doesn't modify any memory and we check the return value.
+-        let ret = unsafe { libc::timerfd_settime(file.as_raw_fd(), 0, &spec, ptr::null_mut()) };
+-        assert!(
+-            0 <= ret,
+-            "TimerFd arm failed: {:#}",
+-            std::io::Error::last_os_error()
+-        );
++        #[cfg(target_os = "macos")]
++        file.arm(duration, interval).expect("TimerFd arm failed");
++
++        #[cfg(target_os = "linux")]
++        {
++            #[allow(clippy::cast_possible_wrap)]
++            let spec = libc::itimerspec {
++                it_value: libc::timespec {
++                    tv_sec: duration.as_secs() as i64,
++                    tv_nsec: duration.subsec_nanos() as i64,
++                },
++                it_interval: if let Some(interval) = interval {
++                    libc::timespec {
++                        tv_sec: interval.as_secs() as i64,
++                        tv_nsec: interval.subsec_nanos() as i64,
++                    }
++                } else {
++                    libc::timespec {
++                        tv_sec: 0,
++                        tv_nsec: 0,
++                    }
++                },
++            };
++            // SAFETY: Safe because this doesn't modify any memory and we check the return value.
++            let ret = unsafe { libc::timerfd_settime(file.as_raw_fd(), 0, &spec, ptr::null_mut()) };
++            assert!(
++                0 <= ret,
++                "TimerFd arm failed: {:#}",
++                std::io::Error::last_os_error()
++            );
++        }
+     }
+ 
+     /// Read the value from the timer. Since a real timer is always created with the NONBLOCK
+@@ -272,11 +296,17 @@ impl TimerFd {
+             #[cfg(any(test, feature = "test-utils"))]
+             TimerFd::Mock(mock) => return mock.read(),
+         };
+-        let mut buf = [0u8; size_of::<u64>()];
+-        match file.read(buf.as_mut_slice()) {
+-            Ok(_) => u64::from_ne_bytes(buf),
+-            Err(inner) if inner.kind() == ErrorKind::WouldBlock => 0,
+-            Err(err) => panic!("TimerFd read failed: {err:#}"),
++        #[cfg(target_os = "macos")]
++        return file.read().expect("TimerFd read failed");
++
++        #[cfg(target_os = "linux")]
++        {
++            let mut buf = [0u8; size_of::<u64>()];
++            match file.read(buf.as_mut_slice()) {
++                Ok(_) => u64::from_ne_bytes(buf),
++                Err(inner) if inner.kind() == ErrorKind::WouldBlock => 0,
++                Err(err) => panic!("TimerFd read failed: {err:#}"),
++            }
+         }
+     }
+ 
+@@ -287,16 +317,22 @@ impl TimerFd {
+             #[cfg(any(test, feature = "test-utils"))]
+             TimerFd::Mock(mock) => return mock.is_armed(),
+         };
+-        // SAFETY: Zero init of a PDO type.
+-        let mut spec: libc::itimerspec = unsafe { std::mem::zeroed() };
+-        // SAFETY: Safe because timerfd_gettime is trusted to only modify `spec`.
+-        let ret = unsafe { libc::timerfd_gettime(file.as_raw_fd(), &mut spec) };
+-        assert!(
+-            0 <= ret,
+-            "TimerFd arm failed: {:#}",
+-            std::io::Error::last_os_error()
+-        );
+-        spec.it_value.tv_sec != 0 || spec.it_value.tv_nsec != 0
++        #[cfg(target_os = "macos")]
++        return file.is_armed();
++
++        #[cfg(target_os = "linux")]
++        {
++            // SAFETY: Zero init of a PDO type.
++            let mut spec: libc::itimerspec = unsafe { std::mem::zeroed() };
++            // SAFETY: Safe because timerfd_gettime is trusted to only modify `spec`.
++            let ret = unsafe { libc::timerfd_gettime(file.as_raw_fd(), &mut spec) };
++            assert!(
++                0 <= ret,
++                "TimerFd arm failed: {:#}",
++                std::io::Error::last_os_error()
++            );
++            spec.it_value.tv_sec != 0 || spec.it_value.tv_nsec != 0
++        }
+     }
+ }
+ 
+diff --git a/src/vmm/Cargo.toml b/src/vmm/Cargo.toml
+--- a/src/vmm/Cargo.toml
++++ b/src/vmm/Cargo.toml
+@@ -64,6 +64,10 @@ zerocopy = { version = "0.8.50" }
+ [target.'cfg(target_arch = "aarch64")'.dependencies]
+ vm-fdt = "0.3.0"
+ 
++[target.'cfg(target_os = "macos")'.dependencies]
++linux-libc = { path = "../../macos/linux-libc" }
++macos-network = { path = "../../macos/network" }
++
+ [dev-dependencies]
+ criterion = { version = "0.8.2", default-features = false }
+ device_tree = "1.1.0"
+diff --git a/src/vmm/src/arch/aarch64/gic/gicv3/mod.rs b/src/vmm/src/arch/aarch64/gic/gicv3/mod.rs
+--- a/src/vmm/src/arch/aarch64/gic/gicv3/mod.rs
++++ b/src/vmm/src/arch/aarch64/gic/gicv3/mod.rs
+@@ -52,6 +52,12 @@ impl GICv3 {
+ 
+     /// Get the size of the GIC redistributors.
+     fn get_redists_size(vcpu_count: u64) -> u64 {
++        // Hypervisor.framework always reserves the region for the most vCPUs it supports.
++        let vcpu_count = if cfg!(target_os = "macos") {
++            256
++        } else {
++            vcpu_count
++        };
+         vcpu_count * GICv3::KVM_VGIC_V3_REDIST_SIZE
+     }
+ 
+@@ -96,7 +102,9 @@ impl GICv3 {
+                 GICv3::get_redists_addr(vcpu_count),
+                 GICv3::get_redists_size(vcpu_count),
+             ],
+-            msi_properties: Some([GICv3::get_msi_address(vcpu_count), GICv3::get_msi_size()]),
++            // There is no ITS on macOS. It is only needed for PCI.
++            msi_properties: cfg!(target_os = "linux")
++                .then(|| [GICv3::get_msi_address(vcpu_count), GICv3::get_msi_size()]),
+             vcpu_count,
+             its_device: None,
+         }))
+diff --git a/src/vmm/src/arch/aarch64/mod.rs b/src/vmm/src/arch/aarch64/mod.rs
+--- a/src/vmm/src/arch/aarch64/mod.rs
++++ b/src/vmm/src/arch/aarch64/mod.rs
+@@ -141,7 +141,7 @@ pub fn configure_system_for_boot(
+     // Commit in 6.10 that resolves this issue:
+     // "e016333745c70c960e02b4a9b123c807669d2b22"("KVM: arm64: Only reset vCPU-scoped feature ID
+     // regs once").
+-    if Version::new(6, 10, 0) <= host_kernel_version() {
++    if cfg!(target_os = "linux") && Version::new(6, 10, 0) <= host_kernel_version() {
+         override_clidr(vcpus)?;
+     }
+ 
+diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
+--- a/src/vmm/src/devices/virtio/block/virtio/device.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
+@@ -12,9 +12,11 @@ use std::fs::{File, OpenOptions};
+ use std::io::{Seek, SeekFrom};
+ use std::num::NonZeroU16;
+ use std::ops::Deref;
++#[cfg(target_os = "linux")]
+ use std::os::fd::AsRawFd;
+-use std::os::linux::fs::MetadataExt;
++#[cfg(target_os = "linux")]
+ use std::os::unix::fs::FileTypeExt;
++use std::os::unix::fs::MetadataExt;
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Mutex, MutexGuard};
+ use vm_memory::ByteValued;
+@@ -207,9 +209,9 @@ impl DiskProperties {
+         // This is how kvmtool does it.
+         let device_id = format!(
+             "{}{}{}",
+-            blk_metadata.st_dev(),
+-            blk_metadata.st_rdev(),
+-            blk_metadata.st_ino()
++            blk_metadata.dev(),
++            blk_metadata.rdev(),
++            blk_metadata.ino()
+         );
+         Ok(device_id)
+     }
+@@ -242,6 +244,7 @@ struct BlockDeviceAttributes {
+ }
+ 
+ /// Try to obtain attributes of the block device from the file descriptor if possible
++#[cfg(target_os = "linux")]
+ fn query_blk_attrs(file: &File) -> Option<BlockDeviceAttributes> {
+     let Ok(metadata) = file.metadata() else {
+         return None;
+@@ -274,6 +277,12 @@ fn query_blk_attrs(file: &File) -> Option<BlockDeviceAttributes> {
+     Some(attrs)
+ }
+ 
++/// Only regular files are used on macOS.
++#[cfg(target_os = "macos")]
++fn query_blk_attrs(_file: &File) -> Option<BlockDeviceAttributes> {
++    None
++}
++
+ /// Try to convert block attributes into the topology value for the virtio-block device
+ fn calculate_blk_size_and_topology(
+     attrs: BlockDeviceAttributes,
+diff --git a/src/vmm/src/devices/virtio/net/mod.rs b/src/vmm/src/devices/virtio/net/mod.rs
+--- a/src/vmm/src/devices/virtio/net/mod.rs
++++ b/src/vmm/src/devices/virtio/net/mod.rs
+@@ -22,6 +22,7 @@ mod event_handler;
+ pub mod metrics;
+ pub mod persist;
+ mod tap;
++#[cfg(target_os = "linux")]
+ pub mod test_utils;
+ 
+ mod generated;
+diff --git a/src/vmm/src/devices/virtio/net/tap.rs b/src/vmm/src/devices/virtio/net/tap.rs
+--- a/src/vmm/src/devices/virtio/net/tap.rs
++++ b/src/vmm/src/devices/virtio/net/tap.rs
+@@ -5,6 +5,9 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the THIRD-PARTY file.
+ 
++// The port replaces how a device is opened.
++#![cfg_attr(target_os = "macos", allow(dead_code, unused_imports))]
++
+ use std::fmt::{self, Debug};
+ use std::fs::File;
+ use std::io::Error as IoError;
+@@ -121,6 +124,7 @@ impl Tap {
+     /// # Arguments
+     ///
+     /// * `if_name` - the name of the interface.
++    #[cfg(target_os = "linux")]
+     pub fn open_named(if_name: &str) -> Result<Tap, TapError> {
+         // SAFETY: Open calls are safe because we give a constant null-terminated
+         // string and verify the result.
+@@ -154,6 +158,17 @@ impl Tap {
+         })
+     }
+ 
++    /// Open the network that the file `if_name` describes. See the crate `macos-network`.
++    #[cfg(target_os = "macos")]
++    pub fn open_named(if_name: &str) -> Result<Tap, TapError> {
++        let terminated_if_name = build_terminated_if_name(if_name)?;
++        let device = macos_network::open(if_name.as_ref()).map_err(TapError::OpenTun)?;
++        Ok(Tap {
++            tap_file: File::from(device),
++            if_name: terminated_if_name,
++        })
++    }
++
+     /// Retrieve the interface's name as a str.
+     pub fn if_name_as_str(&self) -> &str {
+         let len = self
+@@ -165,6 +180,14 @@ impl Tap {
+     }
+ 
+     /// Set the offload flags for the tap interface.
++    #[cfg(target_os = "macos")]
++    pub fn set_offload(&self, _flags: c_uint) -> Result<(), TapError> {
++        // Packets to the guest are complete, whatever it can take.
++        Ok(())
++    }
++
++    /// Set the offload flags for the tap interface.
++    #[cfg(target_os = "linux")]
+     pub fn set_offload(&self, flags: c_uint) -> Result<(), TapError> {
+         // SAFETY: ioctl is safe. Called with a valid tap fd, and we check the return.
+         if unsafe { ioctl_with_val(&self.tap_file, TUNSETOFFLOAD(), c_ulong::from(flags)) } < 0 {
+@@ -175,6 +198,15 @@ impl Tap {
+     }
+ 
+     /// Set the size of the vnet hdr.
++    #[cfg(target_os = "macos")]
++    pub fn set_vnet_hdr_size(&self, size: c_int) -> Result<(), TapError> {
++        // The size that `macos-network` uses.
++        assert_eq!(size, 12);
++        Ok(())
++    }
++
++    /// Set the size of the vnet hdr.
++    #[cfg(target_os = "linux")]
+     pub fn set_vnet_hdr_size(&self, size: c_int) -> Result<(), TapError> {
+         // SAFETY: ioctl is safe. Called with a valid tap fd, and we check the return.
+         if unsafe { ioctl_with_ref(&self.tap_file, TUNSETVNETHDRSZ(), &size) } < 0 {
+diff --git a/src/vmm/src/devices/virtio/vsock/unix/muxer.rs b/src/vmm/src/devices/virtio/vsock/unix/muxer.rs
+--- a/src/vmm/src/devices/virtio/vsock/unix/muxer.rs
++++ b/src/vmm/src/devices/virtio/vsock/unix/muxer.rs
+@@ -720,7 +720,12 @@ impl VsockMuxer {
+ 
+         let mut addr = libc::sockaddr_un {
+             sun_family: libc::sa_family_t::try_from(libc::AF_UNIX).unwrap(),
++            #[cfg(target_os = "linux")]
+             sun_path: [0; 108],
++            #[cfg(target_os = "macos")]
++            sun_path: [0; 104],
++            #[cfg(target_os = "macos")]
++            sun_len: 0,
+         };
+         let path = path.as_bytes();
+         if path.contains(&0) {
+diff --git a/src/vmm/src/io_uring/mod.rs b/src/vmm/src/io_uring/mod.rs
+--- a/src/vmm/src/io_uring/mod.rs
++++ b/src/vmm/src/io_uring/mod.rs
+@@ -109,6 +109,10 @@ impl<T: Debug> IoUring<T> {
+         restrictions: Vec<Restriction>,
+         eventfd: Option<RawFd>,
+     ) -> Result<Self, IoUringError> {
++        if cfg!(target_os = "macos") {
++            return Err(IoUringError::Setup(std::io::ErrorKind::Unsupported.into()));
++        }
++
+         let mut params = io_uring_params {
+             // Create the ring as disabled, so that we may register restrictions.
+             flags: generated::IORING_SETUP_R_DISABLED,
+diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
+--- a/src/vmm/src/lib.rs
++++ b/src/vmm/src/lib.rs
+@@ -12,6 +12,10 @@
+ #![warn(clippy::undocumented_unsafe_blocks)]
+ #![allow(clippy::blanket_clippy_restriction_lints)]
+ 
++// Makes `libc::` in this crate mean libc plus the names that only Linux has.
++#[cfg(target_os = "macos")]
++extern crate linux_libc as libc;
++
+ /// Implements platform specific functionality.
+ /// Supported platforms: x86_64 and aarch64.
+ pub mod arch;
+diff --git a/src/vmm/src/seccomp.rs b/src/vmm/src/seccomp.rs
+--- a/src/vmm/src/seccomp.rs
++++ b/src/vmm/src/seccomp.rs
+@@ -91,7 +91,14 @@ struct SockFprog {
+     filter: *const BpfInstruction,
+ }
+ 
++/// macOS has no seccomp, so filters are ignored.
++#[cfg(target_os = "macos")]
++pub fn apply_filter(_bpf_filter: BpfProgramRef) -> Result<(), InstallationError> {
++    Ok(())
++}
++
+ /// Apply bpf filter.
++#[cfg(target_os = "linux")]
+ pub fn apply_filter(bpf_filter: BpfProgramRef) -> Result<(), InstallationError> {
+     // If the program is empty, don't install the filter.
+     if bpf_filter.is_empty() {
+diff --git a/src/vmm/src/test_utils/mod.rs b/src/vmm/src/test_utils/mod.rs
+--- a/src/vmm/src/test_utils/mod.rs
++++ b/src/vmm/src/test_utils/mod.rs
+@@ -157,8 +157,13 @@ pub fn create_tmp_socket() -> (TempDir, String) {
+             panic!("Cannot create socket");
+         }
+         let mut socket_addr = libc::sockaddr_un {
+-            sun_family: libc::AF_UNIX as u16,
++            sun_family: libc::AF_UNIX as libc::sa_family_t,
++            #[cfg(target_os = "linux")]
+             sun_path: [0; 108],
++            #[cfg(target_os = "macos")]
++            sun_path: [0; 104],
++            #[cfg(target_os = "macos")]
++            sun_len: 0,
+         };
+ 
+         std::ptr::copy(
+diff --git a/src/vmm/src/utils/signal.rs b/src/vmm/src/utils/signal.rs
+--- a/src/vmm/src/utils/signal.rs
++++ b/src/vmm/src/utils/signal.rs
+@@ -1,6 +1,8 @@
+ // Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ // SPDX-License-Identifier: Apache-2.0
+ 
++#![cfg_attr(target_os = "macos", allow(hidden_glob_reexports))]
++
+ use libc::c_int;
+ pub use vmm_sys_util::signal::*;
+ 
+diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
+--- a/src/vmm/src/vstate/memory.rs
++++ b/src/vmm/src/vstate/memory.rs
+@@ -771,6 +771,10 @@ impl GuestRegionMmapExt {
+             (Some(_), _) => {
+                 self.madvise_range(backing_aligned_addr, backing_aligned_len, libc::MADV_REMOVE)?
+             }
++            // Guest memory that the hypervisor maps only goes back to macOS when it is replaced.
++            #[cfg(target_os = "macos")]
++            (None, _) => self.remap_anonymous_range(backing_aligned_addr, backing_aligned_len)?,
++            #[cfg(target_os = "linux")]
+             (None, _) => self.madvise_range(
+                 backing_aligned_addr,
+                 backing_aligned_len,
+@@ -838,7 +842,7 @@ impl GuestRegionMmapExt {
+             };
+             // SAFETY: [start, end) is clamped to this slot, so `host` and the length are
+             // within the region's existing mapping. MAP_FIXED replaces exactly that range.
+-            let ret = unsafe {
++            let map = || unsafe {
+                 libc::mmap(
+                     host.cast(),
+                     u64_to_usize(end - start),
+@@ -848,6 +852,19 @@ impl GuestRegionMmapExt {
+                     0,
+                 )
+             };
++            #[cfg(target_os = "linux")]
++            let ret = map();
++            // The hypervisor does not notice that the host mapping changed, as KVM does.
++            #[cfg(target_os = "macos")]
++            let ret = {
++                let mut ret = libc::MAP_FAILED;
++                kvm_ioctls::discard_guest_memory(host, u64_to_usize(end - start), || {
++                    ret = map();
++                    Ok(())
++                })
++                .map_err(GuestMemoryError::IOError)?;
++                ret
++            };
+             // MAP_FIXED has already unmapped the old range, so a failure here cannot be
+             // recovered from.
+             if ret == libc::MAP_FAILED {
+diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
+--- a/src/vmm/src/vstate/vcpu.rs
++++ b/src/vmm/src/vstate/vcpu.rs
+@@ -5,6 +5,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the THIRD-PARTY file.
+ 
++#[cfg(target_os = "linux")]
+ use std::os::fd::AsRawFd;
+ use std::sync::atomic::{Ordering, fence};
+ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+@@ -27,7 +28,9 @@ use crate::cpu_config::templates::{CpuConfiguration, GuestConfigError};
+ use crate::gdb::target::{GdbTargetError, get_raw_tid};
+ use crate::logger::{IncMetric, METRICS, error, info, warn};
+ use crate::seccomp::{BpfProgram, BpfProgramRef};
+-use crate::utils::signal::{Killable, register_signal_handler, sigrtmin};
++#[cfg(target_os = "linux")]
++use crate::utils::signal::Killable;
++use crate::utils::signal::{register_signal_handler, sigrtmin};
+ use crate::vstate::bus::Bus;
+ use crate::vstate::vm::KvmVm;
+ use crate::{FcExitCode, RECV_TIMEOUT_SEC, VmmError};
+@@ -172,6 +175,13 @@ impl Vcpu {
+     }
+ 
+     /// Obtains a copy of the VcpuFd
++    #[cfg(target_os = "macos")]
++    pub fn copy_kvm_vcpu_fd(&self, _vm: &KvmVm) -> Result<VcpuFd, CopyKvmFdError> {
++        Ok(self.kvm_vcpu.fd.try_clone()?)
++    }
++
++    /// Obtains a copy of the VcpuFd
++    #[cfg(target_os = "linux")]
+     pub fn copy_kvm_vcpu_fd(&self, vm: &KvmVm) -> Result<VcpuFd, CopyKvmFdError> {
+         // SAFETY: We own this fd so it is considered safe to clone
+         let r = unsafe { libc::dup(self.kvm_vcpu.fd.as_raw_fd()) };
+@@ -650,6 +660,9 @@ impl VcpuHandle {
+         // Add a fence to ensure the write is visible to the vpu thread
+         self.vcpu_fd.set_kvm_immediate_exit(1);
+         fence(Ordering::Release);
++        // On macOS the line above has interrupted the vCPU. A signal could hang it: a thread that
++        // waits for a pthread_rwlock, as in `localtime_r`, may never wake up after one.
++        #[cfg(target_os = "linux")]
+         self.vcpu_thread
+             .as_ref()
+             // Safe to unwrap since constructor make this 'Some'.
+diff --git a/src/vmm/src/vstate/vm.rs b/src/vmm/src/vstate/vm.rs
+--- a/src/vmm/src/vstate/vm.rs
++++ b/src/vmm/src/vstate/vm.rs
+@@ -887,14 +887,20 @@ fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
+     // KVM_MEM_LOG_DIRTY_PAGES, but rather it uses 8 bits per page (e.g. 1 byte), setting the
+     // least significant bit to 1 if the page corresponding to a byte is in core (available in
+     // the page cache and resolvable via just a minor page fault).
+-    let r = unsafe { libc::mincore(addr.cast(), len, mincore_bitmap.as_mut_ptr()) };
++    let r = unsafe { libc::mincore(addr.cast(), len, mincore_bitmap.as_mut_ptr().cast()) };
+ 
+     if r != 0 {
+         return Err(VmError::Mincore(vmm_sys_util::errno::Error::last()));
+     }
+ 
++    #[cfg(target_os = "linux")]
++    const HAS_PAGE: u8 = 0x1;
++    // macOS compresses and swaps out memory, and says so.
++    #[cfg(target_os = "macos")]
++    const HAS_PAGE: u8 = (libc::MINCORE_INCORE | libc::MINCORE_PAGED_OUT) as u8;
++
+     for (page_idx, b) in mincore_bitmap.iter().enumerate() {
+-        bitmap[page_idx / 64] |= (*b as u64 & 0x1) << (page_idx as u64 % 64);
++        bitmap[page_idx / 64] |= u64::from(*b & HAS_PAGE != 0) << (page_idx as u64 % 64);
+     }
+ 
+     Ok(bitmap)
