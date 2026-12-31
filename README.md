@@ -13,10 +13,10 @@ team doesn't maintain this project.
 
 ## How it works
 
-Firecracker normally asks KVM, the hypervisor in the Linux kernel, to run a VM. Here, a replacement for
-the Rust crate that talks to KVM makes the same requests to Hypervisor.framework, the hypervisor built
-into macOS. Firecracker's own code still handles the API, the virtual disks, and the snapshots, with a
-small patch where it depends on Linux.
+Firecracker normally asks KVM, the hypervisor in the Linux kernel, to run a VM. This project swaps the
+crate that talks to KVM with an alternative that makes the same requests to Hypervisor.framework, the
+hypervisor built into macOS. The rest of Firecracker's code still handles the API, the virtual disks,
+and the snapshots, with a small patch where it depends on Linux.
 
 macOS has no TAP devices or nftables, so the `firecracker` process also contains a small network stack.
 It applies the firewall rules and passes the guest's traffic to ordinary macOS sockets. See
