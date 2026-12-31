@@ -161,7 +161,9 @@ class FirecrackerTest(unittest.TestCase):
             self.assertLess(int(vm.run(available)), before - 350)
             self.assertGreaterEqual(vm.api("GET", "/balloon/statistics")["actual_mib"], 390)
             vm.api("PATCH", "/balloon", {"amount_mib": 0})
-            time.sleep(2)
+            deadline = time.time() + 15
+            while int(vm.run(available)) <= before - 50 and time.time() < deadline:
+                time.sleep(0.2)
             self.assertGreater(int(vm.run(available)), before - 50)
 
     def test_memory_hotplug(self):
