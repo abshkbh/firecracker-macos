@@ -1,6 +1,6 @@
 # Firecracker for macOS
 
-This is [Firecracker](https://github.com/firecracker-microvm/firecracker) 1.19.0, built to run directly
+Adapts [Firecracker](https://github.com/firecracker-microvm/firecracker) 1.19.0 to run directly
 on a Mac with Apple Silicon. Each VM is one `firecracker` process that uses Apple's
 Hypervisor.framework, so you don't need a Linux VM around it.
 
